@@ -7,9 +7,11 @@ from fakeredis import FakeAsyncRedis
 import httpx
 import numpy as np
 import pytest
+from pydantic import SecretStr
 from redis.asyncio import Redis
 
-from gatekeeper.cache import RedisCache
+from gatekeeper import __main__ as startup
+from gatekeeper.cache import RedisCache, connect_redis
 from gatekeeper.config import Settings
 from gatekeeper.proxy import create_app
 from gatekeeper.router_model import Router
@@ -24,10 +26,13 @@ RESPONSE = {"id": "chatcmpl-1", "object": "chat.completion", "created": 123, "mo
 
 @asynccontextmanager
 async def gateway(handler, settings=None, **kwargs):
-    app = create_app(settings or Settings(_env_file=None, frontier_model="frontier"),
-                     transport=httpx.MockTransport(handler), **kwargs)
+    settings = settings or Settings(_env_file=None, frontier_model="frontier")
+    if not settings.api_key:
+        settings = settings.model_copy(update={"api_key": SecretStr("local-test-key")})
+    app = create_app(settings, transport=httpx.MockTransport(handler), **kwargs)
     async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                                     headers={"Authorization": f"Bearer {settings.api_key.get_secret_value()}"}) as client:
             yield client
 
 
@@ -64,12 +69,106 @@ async def test_upstream_error_and_gate_auth():
         return httpx.Response(429, json={"error": {"message": "quota"}}, headers={"Retry-After": "10"})
 
     async with gateway(upstream, Settings(_env_file=None, api_key="local-key", frontier_model="frontier")) as client:
-        assert (await client.post("/v1/chat/completions", json=REQUEST)).status_code == 401
+        assert (await client.post("/v1/chat/completions", json=REQUEST,
+                                  headers={"Authorization": ""})).status_code == 401
         result = await client.post("/v1/chat/completions", json={**REQUEST, "stream": True},
                                    headers={"Authorization": "Bearer local-key"})
         assert result.status_code == 429
         assert result.headers["Retry-After"] == "10"
         assert result.json()["error"]["message"] == "quota"
+
+
+def test_startup_respects_port(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GK_PORT", raising=False)
+    monkeypatch.delenv("PORT", raising=False)
+    monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
+    assert Settings().port == 8080
+    monkeypatch.setenv("PORT", "7860")
+    calls = []
+    monkeypatch.setattr(startup.uvicorn, "run", lambda app, **options: calls.append((app, options)))
+    startup.main()
+    assert calls == [("gatekeeper.proxy:app", {"host": "0.0.0.0", "port": 7860, "workers": 1,
+                                              "forwarded_allow_ips": ""})]
+
+
+async def test_rediss_requires_certificate_and_hostname_validation():
+    async with connect_redis("rediss://default:example@redis.test:6379/0?ssl_cert_reqs=none&ssl_check_hostname=0",
+                             1.0) as redis:
+        options = redis.connection_pool.connection_kwargs
+        assert options["ssl_cert_reqs"] == "required"
+        assert options["ssl_check_hostname"] is True
+        assert options["host"] == "redis.test" and options["port"] == 6379
+
+
+@pytest.mark.parametrize("spaces", [False, True])
+async def test_public_demo_and_per_ip_rate_limit_without_api_key(monkeypatch, spaces):
+    if spaces:
+        monkeypatch.setenv("SPACE_ID", "test/gatekeeper")
+    else:
+        monkeypatch.delenv("SPACE_ID", raising=False)
+    calls = []
+
+    def upstream(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(200, json=RESPONSE)
+
+    settings = Settings(_env_file=None, frontier_model="frontier", api_key=None)
+    app = create_app(settings, transport=httpx.MockTransport(upstream))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("192.0.2.1", 1234)),
+                                     base_url="http://test") as client:
+            page = await client.get("/")
+            assert page.status_code == 200
+            assert all(label in page.text for label in ("Easy", "Hard", "Cached"))
+            assert "script-src 'nonce-" in page.headers["content-security-policy"]
+            assert (await client.post("/v1/chat/completions", json=REQUEST)).status_code == 401
+            for i in range(10):
+                result = await client.post("/demo/chat", json={"prompt": "Explain the seasons."},
+                                           headers={"X-Forwarded-For": f"203.0.113.{i}, 192.0.2.1"})
+                assert result.status_code == 200
+                assert result.json() == {"answer": "The Earth's axis is tilted.", "decision": "frontier",
+                                         "confidence": None, "bandit_margin": None, "router_latency_ms": 0,
+                                         "estimated_savings_usd": 0}
+            limited = await client.post("/demo/chat", json={"prompt": "One more question"},
+                                        headers={"X-Forwarded-For": "203.0.113.99, 192.0.2.1"})
+            assert limited.status_code == 429
+            assert 1 <= int(limited.headers["Retry-After"]) <= 3600
+        other_peer = "192.0.2.1" if spaces else "192.0.2.2"
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=(other_peer, 1234)),
+                                     base_url="http://test") as other:
+            assert (await other.post("/demo/chat", json={"prompt": "Explain the seasons."},
+                                     headers={"X-Forwarded-For": "203.0.113.99, 192.0.2.2"})).status_code == 200
+        assert len(calls) == 11
+        assert all(call["temperature"] == 0 and call["max_completion_tokens"] == 192 for call in calls)
+
+
+async def test_upstash_cache_isolates_demo_from_authenticated_api():
+    data = {}
+    upstream_calls = []
+
+    def upstream(request):
+        payload = json.loads(request.content)
+        if request.url.host == "redis.test":
+            assert request.headers["Authorization"] == "Bearer test-cache-credential"
+            if payload[0] == "GET":
+                return httpx.Response(200, json={"result": data.get(payload[1])})
+            assert payload[0] == "SET" and payload[3:] == ["EX", 3600]
+            data[payload[1]] = payload[2]
+            return httpx.Response(200, json={"result": "OK"})
+        upstream_calls.append(payload)
+        return httpx.Response(200, json=RESPONSE)
+
+    settings = Settings(_env_file=None, frontier_model="frontier", upstash_redis_rest_url="https://redis.test",
+                        upstash_redis_rest_token="test-cache-credential")
+    async with gateway(upstream, settings) as client:
+        demo = {"prompt": "Explain the seasons."}
+        api = {**REQUEST, "model": "gatekeeper-demo", "temperature": 0, "max_completion_tokens": 192}
+        assert (await client.post("/demo/chat", json=demo)).json()["decision"] == "frontier"
+        assert (await client.post("/demo/chat", json=demo)).json()["decision"] == "exact_cache"
+        assert (await client.post("/v1/chat/completions", json=api)).headers["X-Gatekeeper-Decision"] == "frontier"
+        assert (await client.post("/v1/chat/completions", json=api)).headers["X-Gatekeeper-Decision"] == "exact_cache"
+        assert len(upstream_calls) == 2 and len(data) == 2
 
 
 class Score:

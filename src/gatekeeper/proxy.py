@@ -9,21 +9,19 @@ from uuid import uuid4
 from zipfile import BadZipFile
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 import httpx
 import numpy as np
 from prometheus_client import CONTENT_TYPE_LATEST
 from pydantic import ValidationError
-from redis.asyncio import Redis
-from redis.asyncio.retry import Retry
-from redis.backoff import NoBackoff
 from starlette.background import BackgroundTask
 
 from .bandit import CASCADE_REWARD, FRONTIER, SMALL, BanditRouter
-from .cache import CacheKey, RedisCache, cache_key, calibrated_threshold, fingerprint
+from .cache import CacheKey, RedisCache, UpstashExactCache, cache_key, calibrated_threshold, connect_redis, fingerprint
 from .cascade import rejection_reason, strict_json
 from .config import Settings
-from .features import Embedder, OnnxEmbedder, query_text
+from .demo import DEMO_BODY_BYTES, DEMO_REPLY_TOKENS, DemoLimiter, DemoPrompt, demo_client_ip, demo_page
+from .features import Embedder, OnnxEmbedder, message_text, query_text
 from .router_model import Router
 from .schemas import ChatRequest, ChatResponse, Decision, RouteEvent, Usage
 from .streaming import StreamCapture, replay, sse
@@ -40,11 +38,21 @@ def error(status: int, message: str) -> JSONResponse:
                         status_code=status)
 
 
+async def bounded_body(request: Request, limit: int) -> bytearray | None:
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > limit:
+            return None
+        body.extend(chunk)
+    return body
+
+
 @dataclass
 class Trace:
     start: float = field(default_factory=perf_counter)
     decision: Decision = "frontier"
     confidence: float | None = None
+    bandit_margin: float | None = None
     router_ms: float = 0
     router_outcome: str = "bypassed"
     savings: float | None = None
@@ -72,10 +80,11 @@ class RouteChoice:
     action: int
     confidence: float | None
     context: np.ndarray | None = None
+    bandit_margin: float | None = None
 
 
 class Gateway:
-    def __init__(self, settings: Settings, client: httpx.AsyncClient, cache: RedisCache | None,
+    def __init__(self, settings: Settings, client: httpx.AsyncClient, cache: RedisCache | UpstashExactCache | None,
                  embedder: Embedder | None, router: Router | None, bandit: BanditRouter | None = None):
         self.settings = settings
         self.client = client
@@ -84,6 +93,8 @@ class Gateway:
         self.embedder = embedder
         self.router = router if embedder else None
         self.bandit = bandit if embedder else None
+        self.demo_bandit = (BanditRouter(bandit.mean, bandit.components, None, bandit.policy_id, bandit.alpha)
+                            if self.bandit else None)
         self.policy = {**settings.model_policy(), "router": self.router.policy_id if self.router else None,
                        "bandit": self.bandit.policy_id if self.bandit else None,
                        "guard": "v1", "router_timeout_ms": settings.router_timeout_ms}
@@ -214,21 +225,23 @@ class Gateway:
         envelope = {**payload, "id": f"chatcmpl-{uuid4().hex}", "created": int(time())}
         return self.response(chat, envelope, trace)
 
-    def score_request(self, chat: ChatRequest) -> RouteChoice:
+    def score_request(self, chat: ChatRequest, bandit: BanditRouter | None) -> RouteChoice:
         vector = self.embedder.encode(query_text(chat))
-        return self.choose_route(chat, vector)
+        return self.choose_route(chat, vector, bandit)
 
-    def choose_route(self, chat: ChatRequest, vector: np.ndarray) -> RouteChoice:
+    def choose_route(self, chat: ChatRequest, vector: np.ndarray, bandit: BanditRouter | None) -> RouteChoice:
         confidence = self.router.probability(chat, vector) if self.router else None
         eligible = self.router is None or self.router.select_small(confidence)
-        if self.bandit is None:
+        if bandit is None:
             return RouteChoice(SMALL if eligible else FRONTIER, confidence)
-        context = self.bandit.context(chat, vector)
-        return RouteChoice(self.bandit.select(context, allow_small=eligible), confidence, context)
+        context = bandit.context(chat, vector)
+        action, margin = bandit.decision(context, allow_small=eligible)
+        return RouteChoice(action, confidence, context, margin)
 
-    def observe(self, choice: RouteChoice | None, reward: float):
-        if choice is not None and choice.context is not None:
-            self.bandit.update(choice.action, choice.context, reward)
+    @staticmethod
+    def observe(bandit: BanditRouter | None, choice: RouteChoice | None, reward: float):
+        if bandit is not None and choice is not None and choice.context is not None:
+            bandit.update(choice.action, choice.context, reward)
 
     def embed_for_cache(self, chat: ChatRequest) -> tuple[np.ndarray, bool]:
         return self.embedder.encode_with_truncation(query_text(chat))
@@ -266,19 +279,21 @@ class Gateway:
             trace.router_ms += (perf_counter() - start) * 1000
         return None
 
-    async def dispatch(self, chat: ChatRequest, request: Request, trace: Trace):
-        key = cache_key(chat, ",".join(request.headers.getlist("cache-control")), self.policy) if self.cache else None
+    async def dispatch(self, chat: ChatRequest, request: Request, trace: Trace, *, demo: bool = False):
+        policy = {**self.policy, "surface": "public-demo"} if demo else self.policy
+        bandit = self.demo_bandit if demo else self.bandit
+        key = cache_key(chat, ",".join(request.headers.getlist("cache-control")), policy) if self.cache else None
         if key is not None:
             exact = await self.cache.exact(key)
             if self.usable_cache_hit(chat, exact):
                 trace.decision = "exact_cache"
                 return self.cached_response(chat, exact, trace)
 
-        route = ((self.router is not None or self.bandit is not None) and self.settings.upstream_configured(True)
+        route = ((self.router is not None or bandit is not None) and self.settings.upstream_configured(True)
                  and chat.n in (None, 1) and not chat.model_fields_set & _FRONTIER_FIELDS
                  and all(msg.role in {"user", "assistant", "system", "developer"} and isinstance(msg.content, str)
                          and not msg.model_extra for msg in chat.messages))
-        semantic = key is not None and key.semantic and self.cache.semantic_ready
+        semantic = not demo and key is not None and key.semantic and self.cache.semantic_ready
         semantic_vector = None
         choice = None
         if self.embedder and semantic:
@@ -292,12 +307,13 @@ class Gateway:
                         trace.decision = "semantic_cache"
                         return self.cached_response(chat, match, trace)
                 if route:
-                    choice = await self.local_inference(partial(self.choose_route, chat, vector), trace)
+                    choice = await self.local_inference(partial(self.choose_route, chat, vector, bandit), trace)
         elif route:
-            choice = await self.local_inference(partial(self.score_request, chat), trace)
+            choice = await self.local_inference(partial(self.score_request, chat, bandit), trace)
 
         trace.savings = 0.0
         trace.confidence = choice.confidence if choice else None
+        trace.bandit_margin = choice.bandit_margin if choice else None
         if choice is not None and choice.action == SMALL:
             trace.decision = "small"
             try:
@@ -311,16 +327,16 @@ class Gateway:
                     baseline = self.cost(attempt)
                     trace.savings = baseline - cost if cost is not None and baseline is not None else None
                     if baseline and trace.savings is not None:
-                        self.observe(choice, trace.savings / baseline)
+                        self.observe(bandit, choice, trace.savings / baseline)
                     await self.store(chat, key, attempt, None)
                     return self.response(chat, attempt, trace)
                 trace.savings = -cost if cost is not None else None
             else:
                 trace.savings = None
             trace.decision = "cascade"
-            self.observe(choice, CASCADE_REWARD)
+            self.observe(bandit, choice, CASCADE_REWARD)
         else:
-            self.observe(choice, 0.0)
+            self.observe(bandit, choice, 0.0)
 
         if chat.stream:
             return await self.stream(chat, trace, key, semantic_vector)
@@ -329,6 +345,14 @@ class Gateway:
             return result
         await self.store(chat, key, result, semantic_vector)
         return JSONResponse(result)
+
+    async def run_chat(self, chat: ChatRequest, request: Request, trace: Trace, *, demo: bool = False):
+        try:
+            return await self.dispatch(chat, request, trace, demo=demo)
+        except httpx.TimeoutException:
+            return error(504, "Upstream timed out")
+        except httpx.HTTPError:
+            return error(502, "Upstream connection failed")
 
 
 async def checkpoint_bandit(bandit: BanditRouter, stop: asyncio.Event):
@@ -374,17 +398,19 @@ def create_app(settings: Settings | None = None, *, transport: httpx.AsyncBaseTr
                                                      config.bandit_state_path, scope, config.bandit_alpha)
                 except (OSError, EOFError, ValueError, KeyError, TypeError, BadZipFile, np.linalg.LinAlgError) as exc:
                     logger.warning("Bandit state or projection rejected: %s", exc)
+            if cache is None and config.upstash_redis_rest_url and config.upstash_redis_rest_token:
+                cache = UpstashExactCache(client, config.upstash_redis_rest_url,
+                                          config.upstash_redis_rest_token.get_secret_value(),
+                                          config.cache_namespace, config.cache_ttl_s, config.redis_timeout_s)
             if cache is None and config.redis_url:
-                redis = await resources.enter_async_context(Redis.from_url(
-                    config.redis_url, protocol=2, socket_timeout=config.redis_timeout_s,
-                    socket_connect_timeout=config.redis_timeout_s, retry=Retry(NoBackoff(), 0)))
+                redis = await resources.enter_async_context(connect_redis(config.redis_url, config.redis_timeout_s))
                 try:
                     threshold = calibrated_threshold(config.semantic_calibration, config.semantic_threshold)
                 except (ValueError, KeyError, OSError, TypeError):
                     threshold = None
                     logger.exception("Semantic calibration rejected; using exact cache")
                 cache = RedisCache(redis, config.cache_namespace, config.cache_ttl_s, threshold)
-            if cache is not None and not cache.semantic_ready:
+            if isinstance(cache, RedisCache) and not cache.semantic_ready:
                 await cache.start()
             if embedder is None and (router or bandit or (cache and cache.semantic_ready)):
                 try:
@@ -393,6 +419,7 @@ def create_app(settings: Settings | None = None, *, transport: httpx.AsyncBaseTr
                     logger.exception("Embedding startup failed; using exact cache and frontier")
             gateway = Gateway(config, client, cache, embedder, router, bandit)
             app.state.gateway = gateway
+            app.state.demo_limiter = DemoLimiter()
             stop = asyncio.Event()
             checkpoint = asyncio.create_task(checkpoint_bandit(gateway.bandit, stop)) if gateway.bandit else None
             try:
@@ -405,6 +432,47 @@ def create_app(settings: Settings | None = None, *, transport: httpx.AsyncBaseTr
                     await checkpoint
 
     app = FastAPI(title="Gatekeeper", lifespan=lifespan)
+
+    @app.get("/", response_class=HTMLResponse)
+    async def demo_home():
+        return demo_page()
+
+    @app.post("/demo/chat")
+    async def demo_chat(request: Request):
+        retry_after = request.app.state.demo_limiter.check(demo_client_ip(request))
+        if retry_after is not None:
+            response = error(429, "Demo limit reached. Try again later.")
+            response.headers["Retry-After"] = str(retry_after)
+            return response
+        if request.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return error(415, "Use application/json for demo requests")
+        body = await bounded_body(request, DEMO_BODY_BYTES)
+        if body is None:
+            return error(413, "Demo request body too large")
+        try:
+            demo = DemoPrompt.model_validate(strict_json(body))
+        except (ValueError, RecursionError):
+            return error(400, "Enter a prompt between 1 and 800 characters")
+        gateway: Gateway = request.app.state.gateway
+        chat = ChatRequest.model_validate({"model": "gatekeeper-demo", "temperature": 0,
+                                           "max_completion_tokens": DEMO_REPLY_TOKENS,
+                                           "messages": [{"role": "user", "content": demo.prompt}]})
+        trace = Trace()
+        result = await gateway.run_chat(chat, request, trace, demo=True)
+        if result.status_code == 200:
+            payload = strict_json(result.body)
+            response = JSONResponse({"answer": message_text(payload["choices"][0]["message"].get("content")),
+                                     "decision": trace.decision, "confidence": trace.confidence,
+                                     "bandit_margin": trace.bandit_margin,
+                                     "router_latency_ms": round(trace.router_ms, 3),
+                                     "estimated_savings_usd": trace.savings})
+        else:
+            status = result.status_code if result.status_code in {429, 503, 504} else 502
+            response = error(status, "The demo provider is temporarily unavailable. Try again later.")
+        response.headers["Cache-Control"] = "no-store"
+        response.background = BackgroundTask(trace.record, gateway.telemetry,
+                                             "ok" if response.status_code == 200 else "error")
+        return response
 
     @app.get("/health")
     async def health(request: Request):
@@ -423,25 +491,18 @@ def create_app(settings: Settings | None = None, *, transport: httpx.AsyncBaseTr
     async def completions(request: Request):
         gateway: Gateway = request.app.state.gateway
         key = gateway.settings.api_key
-        if key and not compare_digest(request.headers.get("Authorization", "").encode(),
-                                      f"Bearer {key.get_secret_value()}".encode()):
+        if not key or not compare_digest(request.headers.get("Authorization", "").encode(),
+                                         f"Bearer {key.get_secret_value()}".encode()):
             return error(401, "Invalid Gatekeeper API key")
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > gateway.settings.max_body_bytes:
-                return error(413, "Request body exceeds Gatekeeper limit")
-            body.extend(chunk)
+        body = await bounded_body(request, gateway.settings.max_body_bytes)
+        if body is None:
+            return error(413, "Request body exceeds Gatekeeper limit")
         try:
             chat = ChatRequest.model_validate(strict_json(body))
         except (ValueError, RecursionError):
             return error(400, "Invalid chat completion request")
         trace = Trace()
-        try:
-            result = await gateway.dispatch(chat, request, trace)
-        except httpx.TimeoutException:
-            result = error(504, "Upstream timed out")
-        except httpx.HTTPError:
-            result = error(502, "Upstream connection failed")
+        result = await gateway.run_chat(chat, request, trace)
         if not isinstance(result, StreamingResponse):
             result.headers.update(trace.headers())
             result.background = BackgroundTask(trace.record, gateway.telemetry,

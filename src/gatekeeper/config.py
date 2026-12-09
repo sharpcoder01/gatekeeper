@@ -22,7 +22,8 @@ class Prices(BaseModel):
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="GK_", env_nested_delimiter="__",
-                                      extra="ignore", populate_by_name=True)
+                                      extra="ignore", populate_by_name=True, hide_input_in_errors=True)
+    port: int = Field(default=8080, ge=1, le=65535, validation_alias=AliasChoices("PORT", "GK_PORT", "port"))
     frontier_url: str = "https://api.openai.com/v1"
     small_url: str = "https://api.openai.com/v1"
     frontier_model: str = "gpt-6.2-sol"
@@ -34,7 +35,11 @@ class Settings(BaseSettings):
     small_prices: Prices = Field(default_factory=Prices)
     upstream_timeout_s: float = Field(default=90, gt=0)
     upstream_connections: int = Field(default=100, ge=1)
-    redis_url: str | None = None
+    redis_url: str | None = Field(default=None, repr=False)
+    upstash_redis_rest_url: str | None = Field(default=None, validation_alias=AliasChoices(
+        "GK_UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_URL", "upstash_redis_rest_url"))
+    upstash_redis_rest_token: SecretStr | None = Field(default=None, validation_alias=AliasChoices(
+        "GK_UPSTASH_REDIS_REST_TOKEN", "UPSTASH_REDIS_REST_TOKEN", "upstash_redis_rest_token"))
     redis_timeout_s: float = Field(default=0.15, gt=0)
     cache_ttl_s: int = Field(default=3600, ge=1)
     cache_namespace: str = Field(default="gatekeeper", pattern=r"^[a-zA-Z0-9_]+$")
@@ -67,6 +72,17 @@ class Settings(BaseSettings):
             origin = urlsplit(url)
             if origin.scheme not in {"http", "https"} or not origin.hostname or origin.query or origin.fragment:
                 raise ValueError("Use an HTTP(S) upstream base URL without query or fragment")
+        if self.redis_url:
+            redis = urlsplit(self.redis_url)
+            if redis.scheme not in {"redis", "rediss"} or not redis.hostname:
+                raise ValueError("GK_REDIS_URL must be a redis:// or rediss:// URL")
+        if bool(self.upstash_redis_rest_url) != bool(self.upstash_redis_rest_token):
+            raise ValueError("Set both the Upstash REST URL and token")
+        if self.upstash_redis_rest_url:
+            rest = urlsplit(self.upstash_redis_rest_url)
+            if (rest.scheme != "https" or not rest.hostname or rest.username is not None
+                    or rest.query or rest.fragment):
+                raise ValueError("Use an HTTPS Upstash REST URL without inline credentials, query or fragment")
         if self.frontier_model == "gpt-6.2-sol":
             self.frontier_prices = self.frontier_prices.with_defaults(2, 10)
         if self.small_model == "gpt-6-luna":

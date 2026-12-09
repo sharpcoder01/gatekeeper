@@ -19,7 +19,7 @@ CONTEXT_DIM = PCA_DIM + len(FEATURE_NAMES) + 1
 
 
 class BanditRouter:
-    def __init__(self, mean: np.ndarray, components: np.ndarray, path: Path, policy_id: str, alpha: float):
+    def __init__(self, mean: np.ndarray, components: np.ndarray, path: Path | None, policy_id: str, alpha: float):
         self.mean = np.asarray(mean, dtype=np.float64)
         self.components = np.asarray(components, dtype=np.float64)
         if (self.mean.shape != (EMBEDDING_DIM,) or self.components.shape != (PCA_DIM, EMBEDDING_DIM)
@@ -68,14 +68,18 @@ class BanditRouter:
         return context / max(1.0, np.linalg.norm(context))
 
     def select(self, context: np.ndarray, *, allow_small: bool = True) -> int:
+        return self.decision(context, allow_small=allow_small)[0]
+
+    def decision(self, context: np.ndarray, *, allow_small: bool = True) -> tuple[int, float | None]:
         if not allow_small:
-            return FRONTIER
+            return FRONTIER, None
         with self.lock:
             weighted = self.inverse @ context
             means = np.einsum("ij,ij->i", self.targets, weighted)
             uncertainty = np.sqrt(np.maximum(weighted @ context, 0))
             scores = means + self.alpha * uncertainty
-        return SMALL if scores[SMALL] > scores[FRONTIER] else FRONTIER
+        margin = float(scores[SMALL] - scores[FRONTIER])
+        return (SMALL if margin > 0 else FRONTIER), margin
 
     def update(self, action: int, context: np.ndarray, reward: float):
         if action not in (FRONTIER, SMALL) or context.shape != (CONTEXT_DIM,) or not isfinite(reward):
@@ -92,6 +96,8 @@ class BanditRouter:
 
     def save(self):
         """Checkpoint the latest state atomically, leaving the previous file readable on failure."""
+        if self.path is None:
+            return
         with self.save_lock:
             with self.lock:
                 updates = int(self.counts.sum())

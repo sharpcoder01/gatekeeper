@@ -17,5 +17,5 @@ COPY training/artifacts/routerbench-128/model.joblib training/artifacts/routerbe
 ENV GK_EMBEDDING_CACHE_DIR=/var/cache/gatekeeper GK_BANDIT_STATE_PATH=/var/lib/gatekeeper/bandit_state.npz \
     PYTHONUNBUFFERED=1
 USER gatekeeper
-EXPOSE 8080
-CMD ["uvicorn", "gatekeeper.proxy:app", "--host", "0.0.0.0", "--port", "8080"]
+EXPOSE 8080 7860
+CMD ["python", "-m", "gatekeeper"]

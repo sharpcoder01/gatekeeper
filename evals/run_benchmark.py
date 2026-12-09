@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import httpx
 import numpy as np
+from pydantic import SecretStr
 
 from gatekeeper.config import Settings
 from gatekeeper.proxy import create_app
@@ -86,7 +87,8 @@ async def benchmark(pairs, manifest, args):
                         frontier_model=manifest["frontier_model"], router_mode="lightgbm", redis_url=args.redis_url,
                         small_url="https://replay.invalid/v1", frontier_url="https://replay.invalid/v1",
                         cache_namespace=f"benchmark_{uuid4().hex}", cache_ttl_s=600,
-                        semantic_calibration=args.semantic_calibration, audit_path=None, **guard)
+                        semantic_calibration=args.semantic_calibration, audit_path=None,
+                        api_key=SecretStr(uuid4().hex), **guard)
     router = (Router.load(settings.artifact_dir, settings.small_model, settings.frontier_model, allow_synthetic=True)
               if manifest["synthetic"] else None)
     current: Pair

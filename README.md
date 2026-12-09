@@ -1,3 +1,11 @@
+---
+title: Gatekeeper
+sdk: docker
+app_port: 7860
+colorFrom: blue
+colorTo: green
+---
+
 # Gatekeeper
 
 Gatekeeper serves `POST /v1/chat/completions` for OpenAI-compatible upstreams such as OpenAI, OpenRouter, and vLLM. Configure one small model and one frontier model. Clients call the proxy with the same JSON or SSE request shape they already use.
@@ -23,7 +31,7 @@ flowchart LR
 
 ## Run locally
 
-1. Copy `.env.example` to `.env` and set the provider API keys. The active defaults are `gpt-6-luna` at **$0.10 input / $0.50 output** and `gpt-6.2-sol` at **$2.00 input / $10.00 output** per million tokens, using Standard short-context rates. Set the corresponding prices for custom providers or models. Set `GK_API_KEY` to require a client bearer token. [OpenAI token prices](https://developers.openai.com/api/docs/pricing)
+1. Copy `.env.example` to `.env` and set the provider API keys. The active defaults are `gpt-6-luna` at **$0.10 input / $0.50 output** and `gpt-6.2-sol` at **$2.00 input / $10.00 output** per million tokens, using Standard short-context rates. Set the corresponding prices for custom providers or models. Set `GK_API_KEY` to enable authenticated access to `/v1/chat/completions`. [OpenAI token prices](https://developers.openai.com/api/docs/pricing)
 2. Run `docker compose up --build -d`. The API listens at `http://127.0.0.1:8080/v1`. Health is at `/health`, metrics are at `/metrics`, and the Prometheus UI listens on `http://127.0.0.1:9090`.
 3. Check `/health` for `router_mode`, `router_active`, `bandit_active`, `upstreams_configured`, and `semantic_cache_active`. The bundled LightGBM artifact is matched to the historical RouterBench model IDs. With the active GPT-6 pair, `lightgbm` serves the frontier until you supply a matching artifact. Set `GK_ROUTER_MODE=bandit` to opt into online exploration on the active pair. `upstreams_configured` checks compatibility between the configured endpoints and model IDs from configuration alone.
 
@@ -34,7 +42,32 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"gatekeeper","temperature":0,"messages":[{"role":"user","content":"Explain why the seasons change."}]}'
 ```
 
-For local Python development, use Python 3.11+, install with `python -m pip install -c runtime-constraints.txt -e '.[training,test,lint]'`, and run `uvicorn gatekeeper.proxy:app --port 8080`. Linux deployments need `libgomp1`. The manifest records the serialization versions, model IDs, and artifact digest. Load only artifacts you built or obtained from a trusted source because `joblib` deserializes Python objects.
+For local Python development, use Python 3.11+, install with `python -m pip install -c runtime-constraints.txt -e '.[training,test,lint]'`, and run `python -m gatekeeper`. It binds to `PORT`, which defaults to `8080`. Linux deployments need `libgomp1`. The manifest records the serialization versions, model IDs, and artifact digest. Load only artifacts you built or obtained from a trusted source because `joblib` deserializes Python objects.
+
+## Docker Space demo
+
+This repository includes the Docker Space configuration for port 7860. Hugging Face currently requires a paid plan to create Docker Spaces, even on hardware with no hourly charge. Upstash and Groq offer free tiers subject to their quotas. [Hugging Face Space requirements](https://huggingface.co/docs/hub/spaces-overview) · [Upstash Redis pricing](https://upstash.com/pricing/redis) · [Groq free-plan limits](https://console.groq.com/docs/rate-limits)
+
+Set these Space variables for the Groq demo. [Docker Space variables and secrets](https://huggingface.co/docs/hub/spaces-sdks-docker) · [Groq models and standard prices](https://console.groq.com/docs/models)
+
+| Variable | Value |
+|---|---|
+| `PORT` | `7860` |
+| `GK_SMALL_URL`, `GK_FRONTIER_URL` | `https://api.groq.com/openai/v1` |
+| `GK_SMALL_MODEL` | `openai/gpt-oss-20b` |
+| `GK_FRONTIER_MODEL` | `openai/gpt-oss-120b` |
+| `GK_SMALL_PRICES__INPUT`, `GK_SMALL_PRICES__OUTPUT` | `0.17`, `0.36` USD per million tokens |
+| `GK_FRONTIER_PRICES__INPUT`, `GK_FRONTIER_PRICES__OUTPUT` | `0.33`, `0.71` USD per million tokens |
+| `GK_ROUTER_MODE` | `bandit` |
+| `GK_EMBEDDING_THREADS` | `2` for CPU Basic |
+| `UPSTASH_REDIS_REST_URL` | HTTPS endpoint from the Upstash console |
+| `GK_REDIS_TIMEOUT_S` | `1.0` for remote Redis |
+
+Add Space **Secrets** `GK_SMALL_API_KEY` and `GK_FRONTIER_API_KEY` with the Groq key and `UPSTASH_REDIS_REST_TOKEN` with the Upstash write token. Set `GK_API_KEY` separately to enable the protected `/v1/chat/completions` endpoint. The demo estimates savings at the published token prices, including when a request uses a free quota. [Upstash REST credentials](https://upstash.com/docs/redis/features/restapi)
+
+Spaces limit outbound connections to ports 80, 443, and 8080. The Upstash HTTPS backend provides exact caching over port 443. On hosts that allow Redis TCP, use `GK_REDIS_URL=rediss://...` with certificate and hostname verification. When both are configured, the REST backend takes precedence. [Spaces networking](https://huggingface.co/docs/hub/spaces-overview#networking) · [Upstash TLS](https://upstash.com/docs/redis/features/security)
+
+Open `/` and try **Easy**, **Hard**, or **Cached**. The demo calls the same routing and cascade code as the API and uses its own exact-cache keys and in-memory bandit feedback. With the Groq settings above, the demo shows the LinUCB score margin for the small model. LightGBM displays the classifier's probability when a matching artifact scores the prompt. The demo accepts 800 characters and caps replies at 192 tokens. The single Docker worker enforces a rolling limit of 10 demo requests per IP and 30 across all visitors per hour. These counters reset when the process restarts. Spaces uses the visitor IP appended by its proxy. Other hosts use the connection IP unless you set `FORWARDED_ALLOW_IPS` to trusted proxy addresses. [Spaces proxy behavior](https://github.com/gradio-app/gradio/commit/0326cb3fcf752e03402d2fd3ba1a82c01f6e1158)
 
 ## Request behavior
 

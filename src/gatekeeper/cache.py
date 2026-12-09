@@ -4,9 +4,13 @@ import json
 import logging
 from math import isfinite
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+import httpx
 import numpy as np
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import RedisError, ResponseError
 
 from .cascade import strict_json
@@ -66,6 +70,20 @@ def calibrated_threshold(path: Path | None, minimum: float) -> float | None:
     return threshold
 
 
+def connect_redis(url: str, timeout: float) -> Redis:
+    parts = urlsplit(url)
+    if parts.scheme == "rediss":
+        # redis-py gives URL options precedence over keyword options.
+        options = [(key, value) for key, value in parse_qsl(parts.query)
+                   if key not in {"ssl_cert_reqs", "ssl_check_hostname"}]
+        url = urlunsplit(parts._replace(query=urlencode(options)))
+        tls = {"ssl_cert_reqs": "required", "ssl_check_hostname": True}
+    else:
+        tls = {}
+    return Redis.from_url(url, protocol=2, socket_timeout=timeout, socket_connect_timeout=timeout,
+                          retry=Retry(NoBackoff(), 0), **tls)
+
+
 class RedisCache:
     def __init__(self, redis: Redis, namespace: str, ttl: int, threshold: float | None):
         self.redis = redis
@@ -94,7 +112,7 @@ class RedisCache:
         self.semantic_ready = True
 
     @staticmethod
-    def decode(raw: bytes | None) -> dict | None:
+    def decode(raw: bytes | str | None) -> dict | None:
         if not raw:
             return None
         try:
@@ -148,3 +166,35 @@ class RedisCache:
                 await pipe.execute()
         except RedisError as exc:
             logger.warning("Redis cache write failed: %s", exc)
+
+
+class UpstashExactCache:
+    semantic_ready = False
+
+    def __init__(self, client: httpx.AsyncClient, url: str, token: str, namespace: str, ttl: int, timeout: float):
+        self.client = client
+        self.url = url
+        self.headers = {"Authorization": f"Bearer {token}"}
+        self.prefix = f"{namespace}:v1:exact:"
+        self.ttl = ttl
+        self.timeout = timeout
+
+    async def command(self, command: list):
+        try:
+            response = await self.client.post(self.url, headers=self.headers, json=command, timeout=self.timeout)
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict) and "result" in payload and "error" not in payload:
+                return payload["result"]
+        except (httpx.HTTPError, ValueError):
+            pass
+        logger.warning("Upstash REST %s command failed", command[0])
+        return None
+
+    async def exact(self, key: CacheKey) -> dict | None:
+        data = await self.command(["GET", self.prefix + key.exact])
+        return RedisCache.decode(data) if isinstance(data, str) else None
+
+    async def store(self, key: CacheKey, payload: dict, vector: np.ndarray | None = None):
+        data = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+        await self.command(["SET", self.prefix + key.exact, data, "EX", self.ttl])

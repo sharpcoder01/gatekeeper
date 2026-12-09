@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gatekeeper · Routing demo</title>
+  <style nonce="__NONCE__">
+    :root { color-scheme: dark; font: 16px/1.55 system-ui, sans-serif; color: #eaf0fb; background: #0b1220; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: clamp(24px, 7vw, 80px) 20px; }
+    main { width: min(100%, 760px); margin: auto; }
+    h1 { margin: 0; font-size: clamp(2.6rem, 8vw, 4.6rem); letter-spacing: -.075em; line-height: 1; }
+    p { margin: 12px 0 22px; color: #aab9cf; }
+    form, section { padding: clamp(16px, 4vw, 28px); border: 1px solid #2d405c; border-radius: 18px; background: #111c2e; }
+    section { margin-top: 16px; }
+    fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+    label { font-weight: 650; display: block; margin-bottom: 8px; }
+    textarea { width: 100%; min-height: 114px; resize: vertical; border-radius: 10px; border: 1px solid #3a5070;
+      padding: 12px; background: #0b1424; color: inherit; font: inherit; }
+    textarea:focus-visible, button:focus-visible { outline: 2px solid #80efd5; outline-offset: 3px; }
+    .examples, .submit-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+    .submit-row { justify-content: space-between; }
+    button { padding: 8px 14px; border-radius: 8px; border: 1px solid #3a5070; background: #192842;
+      color: inherit; font: inherit; cursor: pointer; }
+    button[type=submit] { background: #82efd7; color: #102523; border-color: #82efd7; font-weight: 750; }
+    button:disabled { opacity: .55; cursor: wait; }
+    small, dt { color: #aab9cf; }
+    dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 12px; margin: 0 0 18px; }
+    dl div { background: #0c1627; border-radius: 10px; padding: 10px; }
+    dt { font-size: .8rem; }
+    dd { margin: 2px 0 0; color: #82efd7; font: 700 .95rem/1.4 ui-monospace, monospace; overflow-wrap: anywhere; }
+    #answer { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; color: inherit; }
+    #status { margin: 8px 0 0; min-height: 1.5rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Gatekeeper</h1>
+    <p>Route a prompt and inspect the decision, latency, and estimated savings.</p>
+    <form id="demo" action="/demo/chat" method="post">
+      <fieldset id="controls">
+        <label for="prompt">Prompt</label>
+        <textarea id="prompt" maxlength="800" required placeholder="Ask a question"></textarea>
+        <div class="examples" aria-label="Example prompts">
+          <button type="button" data-example="What is the capital of Japan?">Easy</button>
+          <button type="button" data-example="Explain why a greedy choice fails for 0/1 knapsack, then give a concrete counterexample and a correct algorithm.">Hard</button>
+          <button type="button" data-example="In two sentences, explain why Earth has seasons.">Cached</button>
+        </div>
+        <div class="submit-row">
+          <small>Run Cached twice to try an exact hit.</small>
+          <button type="submit">Run prompt</button>
+        </div>
+      </fieldset>
+      <p id="status" role="status"></p>
+    </form>
+    <section id="result" aria-label="Routing result" aria-live="polite" hidden>
+      <dl>
+        <div><dt>Decision</dt><dd id="decision"></dd></div>
+        <div><dt id="score-label">Confidence</dt><dd id="confidence"></dd></div>
+        <div><dt>Router latency</dt><dd id="latency"></dd></div>
+        <div><dt>Est. savings</dt><dd id="savings"></dd></div>
+      </dl>
+      <p id="answer"></p>
+    </section>
+  </main>
+  <script nonce="__NONCE__">
+    const byId = (id) => document.getElementById(id);
+    const form = byId("demo");
+    const input = byId("prompt");
+    document.querySelectorAll("[data-example]").forEach((button) => {
+      button.addEventListener("click", () => {
+        input.value = button.dataset.example;
+        form.requestSubmit();
+      });
+    });
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const value = input.value.trim();
+      if (!value) return;
+      byId("controls").disabled = true;
+      byId("result").hidden = true;
+      byId("status").textContent = "Routing your prompt…";
+      try {
+        const response = await fetch("/demo/chat", {
+          method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({prompt: value})
+        });
+        const data = await response.json();
+        if (!response.ok) {
+          byId("status").textContent = data.error?.message ?? "The demo is temporarily unavailable.";
+          return;
+        }
+        byId("decision").textContent = data.decision;
+        const hasMargin = data.confidence === null && data.bandit_margin !== null;
+        byId("score-label").textContent = hasMargin ? "LinUCB small-model margin" : "Confidence";
+        const score = hasMargin ? data.bandit_margin : data.confidence;
+        byId("confidence").textContent = score === null ? "Unavailable" : score.toFixed(3);
+        byId("latency").textContent = data.router_latency_ms.toFixed(2) + " ms";
+        byId("savings").textContent = data.estimated_savings_usd === null ? "Unavailable" :
+          new Intl.NumberFormat("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 8})
+            .format(data.estimated_savings_usd);
+        byId("answer").textContent = data.answer;
+        byId("status").textContent = "";
+        byId("result").hidden = false;
+      } catch {
+        byId("status").textContent = "The demo is temporarily unavailable.";
+      } finally {
+        byId("controls").disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
