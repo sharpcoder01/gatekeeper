@@ -20,7 +20,12 @@ class DemoPrompt(BaseModel):
     prompt: str = Field(min_length=1, max_length=DEMO_PROMPT_CHARS)
 
 
-def demo_client_ip(request: Request) -> str:
+def demo_client_ip(request: Request, *, trust_render_edge: bool = False) -> str:
+    if trust_render_edge and os.environ.get("RENDER") == "true":
+        # The Free web service has public ingress only, through Cloudflare.
+        connecting_ip = request.headers.getlist("CF-Connecting-IP")
+        if len(connecting_ip) == 1:
+            return connecting_ip[0].strip()
     if os.environ.get("SPACE_ID"):
         # Spaces is proxy-only ingress and appends the visitor IP on the right.
         forwarded = request.headers.getlist("X-Forwarded-For")

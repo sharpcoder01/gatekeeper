@@ -1,0 +1,43 @@
+services:
+  - type: web
+    name: gatekeeper
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: GK_ROUTER_MODE
+        value: bandit
+      - key: GK_EMBEDDING_THREADS
+        value: "1"
+      - key: GK_SMALL_URL
+        value: https://api.groq.com/openai/v1
+      - key: GK_FRONTIER_URL
+        value: https://api.groq.com/openai/v1
+      - key: GK_SMALL_MODEL
+        value: openai/gpt-oss-20b
+      - key: GK_FRONTIER_MODEL
+        value: openai/gpt-oss-120b
+      - key: GK_SMALL_PRICES__INPUT
+        value: "0.17"
+      - key: GK_SMALL_PRICES__OUTPUT
+        value: "0.36"
+      - key: GK_FRONTIER_PRICES__INPUT
+        value: "0.33"
+      - key: GK_FRONTIER_PRICES__OUTPUT
+        value: "0.71"
+      - key: GK_REDIS_TIMEOUT_S
+        value: "1.0"
+      - key: GK_DEMO_TRUST_RENDER_EDGE
+        value: "true"
+      - key: GK_SMALL_API_KEY
+        sync: false
+      - key: GK_FRONTIER_API_KEY
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: GK_API_KEY
+        sync: false

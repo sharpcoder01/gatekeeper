@@ -16,6 +16,8 @@ COPY training/artifacts/routerbench-128/model.joblib training/artifacts/routerbe
      ./training/artifacts/routerbench-128/
 ENV GK_EMBEDDING_CACHE_DIR=/var/cache/gatekeeper GK_BANDIT_STATE_PATH=/var/lib/gatekeeper/bandit_state.npz \
     PYTHONUNBUFFERED=1
+ENV OMP_NUM_THREADS=1
+ENV MALLOC_ARENA_MAX=2
 USER gatekeeper
 EXPOSE 8080 7860
 CMD ["python", "-m", "gatekeeper"]

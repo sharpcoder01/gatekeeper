@@ -439,7 +439,9 @@ def create_app(settings: Settings | None = None, *, transport: httpx.AsyncBaseTr
 
     @app.post("/demo/chat")
     async def demo_chat(request: Request):
-        retry_after = request.app.state.demo_limiter.check(demo_client_ip(request))
+        gateway: Gateway = request.app.state.gateway
+        ip = demo_client_ip(request, trust_render_edge=gateway.settings.demo_trust_render_edge)
+        retry_after = request.app.state.demo_limiter.check(ip)
         if retry_after is not None:
             response = error(429, "Demo limit reached. Try again later.")
             response.headers["Retry-After"] = str(retry_after)
@@ -453,7 +455,6 @@ def create_app(settings: Settings | None = None, *, transport: httpx.AsyncBaseTr
             demo = DemoPrompt.model_validate(strict_json(body))
         except (ValueError, RecursionError):
             return error(400, "Enter a prompt between 1 and 800 characters")
-        gateway: Gateway = request.app.state.gateway
         chat = ChatRequest.model_validate({"model": "gatekeeper-demo", "temperature": 0,
                                            "max_completion_tokens": DEMO_REPLY_TOKENS,
                                            "messages": [{"role": "user", "content": demo.prompt}]})

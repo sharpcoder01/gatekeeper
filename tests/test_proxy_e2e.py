@@ -101,19 +101,22 @@ async def test_rediss_requires_certificate_and_hostname_validation():
         assert options["host"] == "redis.test" and options["port"] == 6379
 
 
-@pytest.mark.parametrize("spaces", [False, True])
-async def test_public_demo_and_per_ip_rate_limit_without_api_key(monkeypatch, spaces):
-    if spaces:
+@pytest.mark.parametrize("platform", ["local", "spaces", "render", "render-disabled"])
+async def test_public_demo_and_per_ip_rate_limit_without_api_key(monkeypatch, platform):
+    monkeypatch.delenv("SPACE_ID", raising=False)
+    monkeypatch.delenv("RENDER", raising=False)
+    if platform == "spaces":
         monkeypatch.setenv("SPACE_ID", "test/gatekeeper")
-    else:
-        monkeypatch.delenv("SPACE_ID", raising=False)
+    if platform in {"render", "render-disabled"}:
+        monkeypatch.setenv("RENDER", "true")
     calls = []
 
     def upstream(request):
         calls.append(json.loads(request.content))
         return httpx.Response(200, json=RESPONSE)
 
-    settings = Settings(_env_file=None, frontier_model="frontier", api_key=None)
+    settings = Settings(_env_file=None, frontier_model="frontier", api_key=None,
+                        demo_trust_render_edge=platform == "render")
     app = create_app(settings, transport=httpx.MockTransport(upstream))
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("192.0.2.1", 1234)),
@@ -124,21 +127,25 @@ async def test_public_demo_and_per_ip_rate_limit_without_api_key(monkeypatch, sp
             assert "script-src 'nonce-" in page.headers["content-security-policy"]
             assert (await client.post("/v1/chat/completions", json=REQUEST)).status_code == 401
             for i in range(10):
+                connecting_ip = "198.51.100.1" if platform == "render" else f"198.51.100.{i}"
                 result = await client.post("/demo/chat", json={"prompt": "Explain the seasons."},
-                                           headers={"X-Forwarded-For": f"203.0.113.{i}, 192.0.2.1"})
+                                           headers={"X-Forwarded-For": f"203.0.113.{i}, 192.0.2.1",
+                                                    "CF-Connecting-IP": connecting_ip})
                 assert result.status_code == 200
                 assert result.json() == {"answer": "The Earth's axis is tilted.", "decision": "frontier",
                                          "confidence": None, "bandit_margin": None, "router_latency_ms": 0,
                                          "estimated_savings_usd": 0}
             limited = await client.post("/demo/chat", json={"prompt": "One more question"},
-                                        headers={"X-Forwarded-For": "203.0.113.99, 192.0.2.1"})
+                                        headers={"X-Forwarded-For": "203.0.113.99, 192.0.2.1",
+                                                 "CF-Connecting-IP": "198.51.100.1"})
             assert limited.status_code == 429
             assert 1 <= int(limited.headers["Retry-After"]) <= 3600
-        other_peer = "192.0.2.1" if spaces else "192.0.2.2"
+        other_peer = "192.0.2.1" if platform in {"spaces", "render"} else "192.0.2.2"
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=(other_peer, 1234)),
                                      base_url="http://test") as other:
             assert (await other.post("/demo/chat", json={"prompt": "Explain the seasons."},
-                                     headers={"X-Forwarded-For": "203.0.113.99, 192.0.2.2"})).status_code == 200
+                                     headers={"X-Forwarded-For": "203.0.113.99, 192.0.2.2",
+                                              "CF-Connecting-IP": "198.51.100.2"})).status_code == 200
         assert len(calls) == 11
         assert all(call["temperature"] == 0 and call["max_completion_tokens"] == 192 for call in calls)
 

@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     frontier_api_key: SecretStr | None = None
     small_api_key: SecretStr | None = None
     api_key: SecretStr | None = None
+    demo_trust_render_edge: bool = False
     frontier_prices: Prices = Field(default_factory=Prices)
     small_prices: Prices = Field(default_factory=Prices)
     upstream_timeout_s: float = Field(default=90, gt=0)

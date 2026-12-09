@@ -44,6 +44,16 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 For local Python development, use Python 3.11+, install with `python -m pip install -c runtime-constraints.txt -e '.[training,test,lint]'`, and run `python -m gatekeeper`. It binds to `PORT`, which defaults to `8080`. Linux deployments need `libgomp1`. The manifest records the serialization versions, model IDs, and artifact digest. Load only artifacts you built or obtained from a trusted source because `joblib` deserializes Python objects.
 
+## Deploy to Render (Free)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/sharpcoder01/gatekeeper)
+
+The blueprint creates a 512 MB Docker web service with the bandit router, Groq's GPT-OSS models, and Upstash HTTPS exact caching. In Render's setup form, enter a Groq API key for both `GK_SMALL_API_KEY` and `GK_FRONTIER_API_KEY`, the Upstash REST URL and read/write token, and a separate key you generate for `GK_API_KEY`.
+
+Open the service's `onrender.com` URL for the demo or `/health` to confirm `bandit_active` is true. Free services spin down after 15 minutes of inactivity. The first request after a spin-down may take longer, and the local bandit state and demo rate limits reset. Upstash cache entries survive a restart until their TTL expires. [Render Free limits](https://render.com/docs/free) · [Upstash REST credentials](https://upstash.com/docs/redis/features/restapi) · [Groq free-plan limits](https://console.groq.com/docs/rate-limits)
+
+The blueprint enables `GK_DEMO_TRUST_RENDER_EDGE` for per-visitor rate limits behind Render's public Cloudflare edge. Turn this setting off if you move to a service that accepts private-network traffic. [Render's client IP guidance](https://render.com/articles/host-pocketbase-on-render)
+
 ## Docker Space demo
 
 This repository includes the Docker Space configuration for port 7860. Hugging Face currently requires a paid plan to create Docker Spaces, even on hardware with no hourly charge. Upstash and Groq offer free tiers subject to their quotas. [Hugging Face Space requirements](https://huggingface.co/docs/hub/spaces-overview) · [Upstash Redis pricing](https://upstash.com/pricing/redis) · [Groq free-plan limits](https://console.groq.com/docs/rate-limits)
