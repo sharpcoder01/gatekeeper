@@ -1,0 +1,68 @@
+{
+  "small_model": "gpt-3.5-turbo-1106",
+  "frontier_model": "gpt-4-1106-preview",
+  "source": [
+    "withmartian/routerbench@a5cc682e4a49d53186b0e3a89ba1d2b629d4f250"
+  ],
+  "synthetic": false,
+  "tau": 0.6424329069852764,
+  "first_pass": {
+    "requests": 1300,
+    "routing_accuracy": 0.7138461538461538,
+    "quality_retention_pct": 93.6923076923077,
+    "quality_retention_lower_95_pct": 92.4899781467026,
+    "baseline_cost_usd": 4.055149999999997,
+    "routed_cost_usd": 1.8882699999999977,
+    "cost_savings_pct": 53.43526133435263,
+    "small_route_rate": 0.8638461538461538,
+    "cache_hit_rate": 0.0,
+    "cascade_rate": 0.6392307692307693,
+    "decisions": {
+      "small": 292,
+      "cascade": 831,
+      "frontier": 177
+    },
+    "router_deadline_rate": 0.0,
+    "router_busy_rate": 0.0,
+    "router_scored_rate": 1.0,
+    "p50_router_overhead_ms": 42.037499999999994,
+    "p95_router_overhead_ms": 97.1661,
+    "p50_proxy_latency_ms": 47.049499999999995,
+    "p95_proxy_latency_ms": 102.2431
+  },
+  "workload": {
+    "requests": 1300,
+    "routing_accuracy": 0.7138461538461538,
+    "quality_retention_pct": 93.6923076923077,
+    "quality_retention_lower_95_pct": 92.4899781467026,
+    "baseline_cost_usd": 4.055149999999997,
+    "routed_cost_usd": 1.8882699999999977,
+    "cost_savings_pct": 53.43526133435263,
+    "small_route_rate": 0.8638461538461538,
+    "cache_hit_rate": 0.0,
+    "cascade_rate": 0.6392307692307693,
+    "decisions": {
+      "small": 292,
+      "cascade": 831,
+      "frontier": 177
+    },
+    "router_deadline_rate": 0.0,
+    "router_busy_rate": 0.0,
+    "router_scored_rate": 1.0,
+    "p50_router_overhead_ms": 42.037499999999994,
+    "p95_router_overhead_ms": 97.1661,
+    "p50_proxy_latency_ms": 47.049499999999995,
+    "p95_proxy_latency_ms": 102.2431
+  },
+  "router_budget_ms": 1000.0,
+  "pricing_usd_per_million": {
+    "small": {
+      "input": 0,
+      "output": 0
+    },
+    "frontier": {
+      "input": 0,
+      "output": 0
+    }
+  }
+}

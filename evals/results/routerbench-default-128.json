@@ -1,0 +1,68 @@
+{
+  "small_model": "gpt-3.5-turbo-1106",
+  "frontier_model": "gpt-4-1106-preview",
+  "source": [
+    "withmartian/routerbench@a5cc682e4a49d53186b0e3a89ba1d2b629d4f250"
+  ],
+  "synthetic": false,
+  "tau": 0.6963029096492663,
+  "first_pass": {
+    "requests": 1300,
+    "routing_accuracy": 0.6876923076923077,
+    "quality_retention_pct": 93.61538461538461,
+    "quality_retention_lower_95_pct": 92.40697139795067,
+    "baseline_cost_usd": 4.055149999999997,
+    "routed_cost_usd": 1.8507939999999976,
+    "cost_savings_pct": 54.35941950359422,
+    "small_route_rate": 0.7915384615384615,
+    "cache_hit_rate": 0.0,
+    "cascade_rate": 0.5638461538461539,
+    "decisions": {
+      "small": 296,
+      "cascade": 733,
+      "frontier": 271
+    },
+    "router_deadline_rate": 0.0,
+    "router_busy_rate": 0.0,
+    "router_scored_rate": 1.0,
+    "p50_router_overhead_ms": 29.253,
+    "p95_router_overhead_ms": 39.72644999999999,
+    "p50_proxy_latency_ms": 33.8425,
+    "p95_proxy_latency_ms": 44.443349999999995
+  },
+  "workload": {
+    "requests": 1300,
+    "routing_accuracy": 0.6876923076923077,
+    "quality_retention_pct": 93.61538461538461,
+    "quality_retention_lower_95_pct": 92.40697139795067,
+    "baseline_cost_usd": 4.055149999999997,
+    "routed_cost_usd": 1.8507939999999976,
+    "cost_savings_pct": 54.35941950359422,
+    "small_route_rate": 0.7915384615384615,
+    "cache_hit_rate": 0.0,
+    "cascade_rate": 0.5638461538461539,
+    "decisions": {
+      "small": 296,
+      "cascade": 733,
+      "frontier": 271
+    },
+    "router_deadline_rate": 0.0,
+    "router_busy_rate": 0.0,
+    "router_scored_rate": 1.0,
+    "p50_router_overhead_ms": 29.253,
+    "p95_router_overhead_ms": 39.72644999999999,
+    "p50_proxy_latency_ms": 33.8425,
+    "p95_proxy_latency_ms": 44.443349999999995
+  },
+  "router_budget_ms": 120.0,
+  "pricing_usd_per_million": {
+    "small": {
+      "input": 0,
+      "output": 0
+    },
+    "frontier": {
+      "input": 0,
+      "output": 0
+    }
+  }
+}

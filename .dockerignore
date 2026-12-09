@@ -1,0 +1,13 @@
+.cache
+.git
+.pytest_cache
+.venv*
+.env*
+**/__pycache__
+**/*.egg-info
+training/artifacts/*
+!training/artifacts/routerbench-128/
+training/artifacts/routerbench-128/*
+!training/artifacts/routerbench-128/model.joblib
+!training/artifacts/routerbench-128/threshold_config.json
+!training/artifacts/routerbench-128/bandit_pca.npz

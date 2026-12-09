@@ -1,0 +1,65 @@
+{
+  "small_model": "gpt-3.5-turbo-0613",
+  "frontier_model": "gpt-4-1106-preview",
+  "source": [
+    "lmarena-ai/arena-human-preference-55k@18c298340948c0e7f7727399fd459cca6ce0ca6f"
+  ],
+  "synthetic": false,
+  "tau": 0.4543497931093075,
+  "first_pass": {
+    "requests": 124,
+    "routing_accuracy": 0.6153846153846154,
+    "quality_retention_pct": 95.16129032258065,
+    "quality_retention_lower_95_pct": 90.91639929755503,
+    "baseline_cost_usd": 1.642409999999999,
+    "routed_cost_usd": 1.548509499999999,
+    "cost_savings_pct": 5.717238691922233,
+    "cache_hit_rate": 0.0,
+    "cascade_rate": 0.0,
+    "decisions": {
+      "frontier": 112,
+      "small": 12
+    },
+    "router_deadline_rate": 0.25806451612903225,
+    "router_busy_rate": 0.008064516129032258,
+    "router_scored_rate": 0.7338709677419355,
+    "p50_router_overhead_ms": 8.649,
+    "p95_router_overhead_ms": 13.095399999999998,
+    "p50_proxy_latency_ms": 11.837,
+    "p95_proxy_latency_ms": 18.6758
+  },
+  "workload": {
+    "requests": 248,
+    "routing_accuracy": 0.6195652173913043,
+    "quality_retention_pct": 95.16129032258065,
+    "quality_retention_lower_95_pct": null,
+    "baseline_cost_usd": 3.2848200000000003,
+    "routed_cost_usd": 1.566339499999999,
+    "cost_savings_pct": 52.31581943607263,
+    "cache_hit_rate": 0.4959677419354839,
+    "cascade_rate": 0.0,
+    "decisions": {
+      "frontier": 113,
+      "small": 12,
+      "exact_cache": 123
+    },
+    "router_deadline_rate": 0.12903225806451613,
+    "router_busy_rate": 0.004032258064516129,
+    "router_scored_rate": 0.3709677419354839,
+    "p50_router_overhead_ms": 8.7175,
+    "p95_router_overhead_ms": 13.088099999999999,
+    "p50_proxy_latency_ms": 6.614,
+    "p95_proxy_latency_ms": 17.298699999999997
+  },
+  "router_budget_ms": 12.0,
+  "pricing_usd_per_million": {
+    "small": {
+      "input": 1.5,
+      "output": 2.0
+    },
+    "frontier": {
+      "input": 10.0,
+      "output": 30.0
+    }
+  }
+}

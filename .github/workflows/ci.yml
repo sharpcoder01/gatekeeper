@@ -1,0 +1,65 @@
+name: CI
+
+on: [push, pull_request, workflow_call]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis/redis-stack-server:7.4.0-v8
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      GK_TEST_ONNX: '1'
+      GK_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      OMP_NUM_THREADS: '2'
+      HF_HUB_DOWNLOAD_TIMEOUT: '120'
+      HF_HUB_DISABLE_XET: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            runtime-constraints.txt
+      - uses: actions/cache@v5
+        with:
+          path: |
+            .cache/fastembed
+            .cache/routerbench_0shot.pkl
+          key: ${{ runner.os }}-routerbench-a5cc682-bge-ea104da
+      - run: pip install -c runtime-constraints.txt -e '.[training,test,lint]'
+      - run: ruff check .
+      - run: pytest -q
+      - name: Prepare the pinned RouterBench split
+        run: |
+          mkdir -p .cache
+          if [[ ! -f .cache/routerbench_0shot.pkl ]]; then
+            curl --fail --silent --show-error --location --retry 3 \
+              'https://huggingface.co/datasets/withmartian/routerbench/resolve/a5cc682e4a49d53186b0e3a89ba1d2b629d4f250/routerbench_0shot.pkl?download=true' \
+              -o .cache/routerbench_0shot.pkl
+          fi
+          python -m training.prepare_data --routerbench-pickle .cache/routerbench_0shot.pkl \
+            --limit 13000 --output .cache/routerbench-pairs.jsonl
+      - name: Gate held-out quality and latency
+        run: |
+          python -m evals.run_benchmark --data .cache/routerbench-pairs.jsonl \
+            --redis-url "$GK_TEST_REDIS_URL" --max-p95-router-overhead-ms 50.0 \
+            --json .cache/ci-benchmark.json
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: routerbench-ci-report
+          path: .cache/ci-benchmark.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+      - run: docker build .
