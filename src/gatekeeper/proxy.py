@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
@@ -21,11 +23,12 @@ from .cache import CacheKey, RedisCache, UpstashExactCache, cache_key, calibrate
 from .cascade import rejection_reason, strict_json
 from .config import Settings
 from .demo import DEMO_BODY_BYTES, DEMO_REPLY_TOKENS, DemoLimiter, DemoPrompt, demo_client_ip, demo_page
-from .features import Embedder, OnnxEmbedder, message_text, query_text
+from .features import Embedder, OnnxEmbedder, message_text, query_text, structural_features
 from .router_model import Router
 from .schemas import ChatRequest, ChatResponse, Decision, RouteEvent, Usage
 from .streaming import StreamCapture, replay, sse
 from .telemetry import Telemetry
+from .trace_emitter import Feedback, FeedbackHistory, TEXT_LIMIT, TraceEmitter, trace_inputs
 
 logger = logging.getLogger(__name__)
 _FRONTIER_FIELDS = {"tools", "tool_choice", "functions", "function_call", "parallel_tool_calls",
@@ -56,6 +59,10 @@ class Trace:
     router_ms: float = 0
     router_outcome: str = "bypassed"
     savings: float | None = None
+    emit: bool = False
+    choice: RouteChoice | None = None
+    payload: dict | None = None
+    cascade_cost: float | None = None
 
     def latency(self):
         return (perf_counter() - self.start) * 1000
@@ -100,6 +107,9 @@ class Gateway:
                        "guard": "v1", "router_timeout_ms": settings.router_timeout_ms}
         self.embedding_slots = asyncio.Semaphore(settings.embedding_concurrency)
         self.in_flight_inference: set[asyncio.Task] = set()
+        self.feedback = FeedbackHistory()
+        self.emitter = (TraceEmitter(client, settings.traceguard_url, settings.traceguard_api_key.get_secret_value())
+                        if settings.traceguard_url else None)
 
     @staticmethod
     def warm_embedder(settings: Settings):
@@ -111,8 +121,15 @@ class Gateway:
     def build_upstream(self, chat: ChatRequest, *, small: bool = False, stream: bool = False):
         url, model, key, _ = self.settings.upstream(small)
         headers = {"Authorization": f"Bearer {key.get_secret_value()}"} if key else {}
-        return self.client.build_request("POST", f"{url.rstrip('/')}/chat/completions",
-                                         headers=headers, json=chat.upstream_payload(model, stream))
+        payload = chat.upstream_payload(model, stream)
+        if self.emitter:
+            payload.pop("retrieved_contexts", None)
+            metadata = payload.get("metadata")
+            if isinstance(metadata, dict) and "retrieved_contexts" in metadata:
+                metadata.pop("retrieved_contexts")
+                if not metadata:
+                    payload.pop("metadata")
+        return self.client.build_request("POST", f"{url.rstrip('/')}/chat/completions", headers=headers, json=payload)
 
     async def complete(self, chat: ChatRequest, *, small: bool = False) -> dict | Response:
         if not self.settings.upstream_configured(small):
@@ -166,13 +183,17 @@ class Gateway:
 
         async def events():
             outcome = "interrupted"
-            capture = StreamCapture(key is not None)
+            capture = StreamCapture(key is not None, trace_limit=TEXT_LIMIT if trace.emit else 0)
             try:
                 async for chunk in upstream.aiter_bytes():
                     capture.feed(chunk)
                     yield chunk
                 if capture.done and not capture.failed:
                     outcome = "ok"
+                    if trace.emit and capture.trace_parts:
+                        trace.payload = {"model": capture.trace_model,
+                                         "choices": [{"message": {"content": "".join(capture.trace_parts)}}],
+                                         "usage": capture.usage}
                     payload = capture.completion()
                     if payload:
                         await self.store(chat, key, payload, vector)
@@ -207,6 +228,8 @@ class Gateway:
 
     def response(self, chat: ChatRequest, payload: dict, trace: Trace):
         if not chat.stream:
+            if trace.emit:
+                trace.payload = payload
             return JSONResponse(payload)
         async def events():
             outcome = "interrupted"
@@ -214,6 +237,8 @@ class Gateway:
                 async for event in replay(payload, bool((chat.stream_options or {}).get("include_usage"))):
                     yield event
                 outcome = "ok"
+                if trace.emit:
+                    trace.payload = payload
             finally:
                 await trace.record(self.telemetry, outcome)
 
@@ -329,14 +354,17 @@ class Gateway:
                     if baseline and trace.savings is not None:
                         self.observe(bandit, choice, trace.savings / baseline)
                     await self.store(chat, key, attempt, None)
+                    trace.choice = choice if trace.emit else None
                     return self.response(chat, attempt, trace)
                 trace.savings = -cost if cost is not None else None
+                trace.cascade_cost = cost
             else:
                 trace.savings = None
             trace.decision = "cascade"
             self.observe(bandit, choice, CASCADE_REWARD)
         else:
             self.observe(bandit, choice, 0.0)
+            trace.choice = choice if trace.emit else None
 
         if chat.stream:
             return await self.stream(chat, trace, key, semantic_vector)
@@ -344,7 +372,7 @@ class Gateway:
         if isinstance(result, Response):
             return result
         await self.store(chat, key, result, semantic_vector)
-        return JSONResponse(result)
+        return self.response(chat, result, trace)
 
     async def run_chat(self, chat: ChatRequest, request: Request, trace: Trace, *, demo: bool = False):
         try:
@@ -353,6 +381,63 @@ class Gateway:
             return error(504, "Upstream timed out")
         except httpx.HTTPError:
             return error(502, "Upstream connection failed")
+
+    async def finish(self, chat: ChatRequest, trace: Trace, status: int, *, streamed: bool):
+        payload = trace.payload
+        if payload is not None:
+            query, contexts = trace_inputs(chat)
+            answer = message_text(payload["choices"][0]["message"].get("content"))[:TEXT_LIMIT].strip()
+            if query and answer:
+                cached = trace.decision in {"exact_cache", "semantic_cache"}
+                model = payload.get("model")
+                small = trace.decision == "small" or (cached and model == self.settings.small_model)
+                model = model or self.settings.upstream(small)[1]
+                cost = 0.0 if cached else self.cost(payload, small=small)
+                if trace.decision == "cascade":
+                    cost = cost + trace.cascade_cost if cost is not None and trace.cascade_cost is not None else None
+                choice = trace.choice
+                has_features = choice is not None and choice.context is not None
+                structure = structural_features(chat) if has_features and query == query_text(chat) else None
+                trace_id = self.feedback.issue(arm=choice.action if has_features else FRONTIER,
+                                               query=query, grounded=bool(contexts), structure=structure)
+                submitted = self.emitter.submit({
+                    "trace_id": trace_id, "query": query, "response": answer, "retrieved_contexts": contexts,
+                    "model": model[:256], "prompt_version": "gatekeeper-v1", "latency_ms": trace.latency(),
+                    "cost_usd": cost if cost is not None else 0.0,
+                    "metadata": {"model_tier": "small" if small else "frontier", "model_name": model[:256],
+                                 "cost_known": cost is not None, "decision": trace.decision},
+                })
+                if submitted and has_features:
+                    self.feedback.remember(trace_id, choice.action, choice.context, bool(contexts))
+        if not streamed:
+            await trace.record(self.telemetry, "ok" if status < 400 else "error")
+
+    def feedback_context(self, query: str, structure: np.ndarray):
+        return self.bandit.context_from_structure(structure, self.embedder.encode(query))
+
+    async def apply_feedback(self, item: Feedback):
+        if self.bandit is None:
+            return error(503, "Bandit routing is unavailable")
+        if item.trace_id in self.feedback.applied:
+            return {"status": "duplicate"}
+        recent = self.feedback.recall(item.trace_id)
+        if recent is not None:
+            arm, context, grounded = recent
+        else:
+            fallback = self.feedback.reconstruct(item.trace_id, item.query) if item.query else None
+            if fallback is None:
+                return error(404, "No routed features for this trace")
+            arm, grounded, structure = fallback
+            context = await self.local_inference(partial(self.feedback_context, item.query, structure), Trace())
+            if context is None:
+                return error(503, "Feedback inference is busy or unavailable")
+            if item.trace_id in self.feedback.applied:
+                return {"status": "duplicate"}
+        if not grounded and item.reason == "hallucination_or_tool_error":
+            return {"status": "ignored_no_context"}
+        self.bandit.update(arm, context, item.reward)
+        self.feedback.mark_applied(item.trace_id)
+        return {"status": "applied"}
 
 
 async def checkpoint_bandit(bandit: BanditRouter, stop: asyncio.Event):
@@ -422,9 +507,12 @@ def create_app(settings: Settings | None = None, *, transport: httpx.AsyncBaseTr
             app.state.demo_limiter = DemoLimiter()
             stop = asyncio.Event()
             checkpoint = asyncio.create_task(checkpoint_bandit(gateway.bandit, stop)) if gateway.bandit else None
+            emitter_worker = asyncio.create_task(gateway.emitter.run()) if gateway.emitter else None
             try:
                 yield
             finally:
+                if emitter_worker:
+                    await gateway.emitter.close(emitter_worker)
                 if gateway.in_flight_inference:
                     await asyncio.gather(*gateway.in_flight_inference, return_exceptions=True)
                 if checkpoint:
@@ -502,13 +590,32 @@ def create_app(settings: Settings | None = None, *, transport: httpx.AsyncBaseTr
             chat = ChatRequest.model_validate(strict_json(body))
         except (ValueError, RecursionError):
             return error(400, "Invalid chat completion request")
-        trace = Trace()
+        trace = Trace(emit=gateway.emitter is not None)
         result = await gateway.run_chat(chat, request, trace)
-        if not isinstance(result, StreamingResponse):
+        streamed = isinstance(result, StreamingResponse)
+        if not streamed:
             result.headers.update(trace.headers())
-            result.background = BackgroundTask(trace.record, gateway.telemetry,
-                                               "ok" if result.status_code < 400 else "error")
+        if trace.emit or not streamed:
+            result.background = BackgroundTask(gateway.finish, chat, trace, result.status_code, streamed=streamed)
         return result
+
+    @app.post("/v1/bandit/feedback")
+    async def bandit_feedback(request: Request):
+        gateway: Gateway = request.app.state.gateway
+        key = gateway.settings.api_key
+        candidate = request.headers.get("Authorization")
+        if candidate is None:
+            candidate = f"Bearer {request.headers.get('X-API-Key', '')}"
+        if not key or not compare_digest(candidate.encode(), f"Bearer {key.get_secret_value()}".encode()):
+            return error(401, "Invalid Gatekeeper API key")
+        body = await bounded_body(request, 64 * 1024)
+        if body is None:
+            return error(413, "Feedback body exceeds Gatekeeper limit")
+        try:
+            item = Feedback.model_validate(strict_json(body))
+        except (ValueError, RecursionError):
+            return error(400, "Invalid bandit feedback")
+        return await gateway.apply_feedback(item)
 
     return app
 

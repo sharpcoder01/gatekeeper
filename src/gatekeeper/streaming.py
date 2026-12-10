@@ -31,7 +31,7 @@ async def replay(payload: dict, include_usage: bool):
 class StreamCapture:
     """Read OpenAI SSE metadata while forwarding the original bytes unchanged."""
 
-    def __init__(self, cacheable: bool, limit: int = 1_048_576):
+    def __init__(self, cacheable: bool, limit: int = 1_048_576, trace_limit: int = 0):
         self.cacheable = cacheable
         self.limit = limit
         self.pending = b""
@@ -42,6 +42,9 @@ class StreamCapture:
         self.metadata: dict = {}
         self.usage = None
         self.finish = None
+        self.trace_remaining = trace_limit
+        self.trace_parts: list[str] = []
+        self.trace_model = None
 
     def feed(self, chunk: bytes):
         lines = (self.pending + chunk).split(b"\n")
@@ -71,6 +74,14 @@ class StreamCapture:
         self.failed |= "error" in event
         if isinstance(event.get("usage"), dict):
             self.usage = event["usage"]
+        if self.trace_remaining and not self.failed:
+            if isinstance(event.get("model"), str):
+                self.trace_model = event["model"][:256]
+            for choice in event.get("choices", []):
+                content = choice.get("delta", {}).get("content")
+                if choice.get("index") == 0 and isinstance(content, str) and content:
+                    self.trace_parts.append(content[:self.trace_remaining])
+                    self.trace_remaining -= min(len(content), self.trace_remaining)
         if not self.cacheable or self.failed:
             return
         for name in ("id", "model", "created", "system_fingerprint", "service_tier"):

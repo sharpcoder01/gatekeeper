@@ -62,7 +62,10 @@ class BanditRouter:
         return bandit
 
     def context(self, chat: ChatRequest, vector: np.ndarray) -> np.ndarray:
-        structure = structural_features(chat).astype(float)
+        return self.context_from_structure(structural_features(chat), vector)
+
+    def context_from_structure(self, features: np.ndarray, vector: np.ndarray) -> np.ndarray:
+        structure = features.astype(float)
         structure[[0, 2, 6]] = np.log1p(structure[[0, 2, 6]]) / [10, 5, 5]
         context = np.concatenate((self.components @ (vector - self.mean), structure, [1.0]))
         return context / max(1.0, np.linalg.norm(context))

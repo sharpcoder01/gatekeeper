@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     frontier_api_key: SecretStr | None = None
     small_api_key: SecretStr | None = None
     api_key: SecretStr | None = None
+    traceguard_url: str | None = None
+    traceguard_api_key: SecretStr | None = None
     demo_trust_render_edge: bool = False
     frontier_prices: Prices = Field(default_factory=Prices)
     small_prices: Prices = Field(default_factory=Prices)
@@ -69,6 +71,13 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_upstreams(self):
+        if bool(self.traceguard_url) != bool(self.traceguard_api_key):
+            raise ValueError("Set both Gatekeeper TraceGuard settings")
+        if self.traceguard_url:
+            target = urlsplit(self.traceguard_url)
+            if (target.scheme != "https" or not target.hostname or target.username is not None
+                    or target.query or target.fragment):
+                raise ValueError("Use an HTTPS TraceGuard URL without inline credentials, query or fragment")
         for url in (self.frontier_url, self.small_url):
             origin = urlsplit(url)
             if origin.scheme not in {"http", "https"} or not origin.hostname or origin.query or origin.fragment:
